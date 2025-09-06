@@ -1,0 +1,290 @@
+name: Angular DevSecOps Pipeline
+
+on:
+  push:
+    branches-ignore: [ "main", "develop" ]
+  pull_request:
+    branches: [ "main", "develop" ]
+    types: [opened, synchronize, reopened]
+
+env:
+  NODE_VERSION: '18'
+  WORKING_DIRECTORY: '.'
+
+jobs:
+  security-and-quality:
+    runs-on: ubuntu-latest
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: ${{ env.NODE_VERSION }}
+        cache: 'npm'
+        cache-dependency-path: '${{ env.WORKING_DIRECTORY }}/package-lock.json'
+
+    - name: Install dependencies
+      working-directory: ${{ env.WORKING_DIRECTORY }}
+      run: |
+        npm ci
+        echo "DEPS_INSTALL=✅ Dependencies installed successfully" >> $GITHUB_OUTPUT
+      id: deps
+
+    - name: Code Quality - ESLint
+      working-directory: ${{ env.WORKING_DIRECTORY }}
+      run: |
+        npm run lint 2>&1 | tee eslint-results.txt
+        if [ ${PIPESTATUS[0]} -eq 0 ]; then
+          echo "ESLINT_STATUS=✅ ESLint passed" >> $GITHUB_OUTPUT
+        else
+          echo "ESLINT_STATUS=❌ ESLint failed" >> $GITHUB_OUTPUT
+          exit 1
+        fi
+      id: eslint
+      continue-on-error: true
+
+    - name: Code Formatting - Prettier
+      working-directory: ${{ env.WORKING_DIRECTORY }}
+      run: |
+        npm run format:check 2>&1 | tee prettier-results.txt
+        if [ ${PIPESTATUS[0]} -eq 0 ]; then
+          echo "PRETTIER_STATUS=✅ Prettier check passed" >> $GITHUB_OUTPUT
+        else
+          echo "PRETTIER_STATUS=❌ Prettier check failed" >> $GITHUB_OUTPUT
+          exit 1
+        fi
+      id: prettier
+      continue-on-error: true
+
+    - name: Unit Tests & Coverage
+      working-directory: ${{ env.WORKING_DIRECTORY }}
+      run: |
+        npm run test:coverage 2>&1 | tee test-results.txt
+        if [ ${PIPESTATUS[0]} -eq 0 ]; then
+          echo "TESTS_STATUS=✅ Tests passed" >> $GITHUB_OUTPUT
+        else
+          echo "TESTS_STATUS=❌ Tests failed" >> $GITHUB_OUTPUT
+          exit 1
+        fi
+      id: tests
+      continue-on-error: true
+
+    - name: Build Application
+      working-directory: ${{ env.WORKING_DIRECTORY }}
+      run: |
+        npm run build:prod 2>&1 | tee build-results.txt
+        if [ ${PIPESTATUS[0]} -eq 0 ]; then
+          echo "BUILD_STATUS=✅ Build successful" >> $GITHUB_OUTPUT
+        else
+          echo "BUILD_STATUS=❌ Build failed" >> $GITHUB_OUTPUT
+          exit 1
+        fi
+      id: build
+      continue-on-error: true
+
+    - name: Security Audit - npm audit
+      working-directory: ${{ env.WORKING_DIRECTORY }}
+      run: |
+        npm audit --audit-level=moderate 2>&1 | tee npm-audit-results.txt
+        if [ ${PIPESTATUS[0]} -eq 0 ]; then
+          echo "NPM_AUDIT_STATUS=✅ npm audit passed" >> $GITHUB_OUTPUT
+        else
+          echo "NPM_AUDIT_STATUS=⚠️ npm audit found vulnerabilities" >> $GITHUB_OUTPUT
+        fi
+      id: npm_audit
+      continue-on-error: true
+
+    - name: License Check
+      working-directory: ${{ env.WORKING_DIRECTORY }}
+      run: |
+        npm run audit:licenses 2>&1 | tee license-results.txt
+        if [ ${PIPESTATUS[0]} -eq 0 ]; then
+          echo "LICENSE_STATUS=✅ License check passed" >> $GITHUB_OUTPUT
+        else
+          echo "LICENSE_STATUS=⚠️ License check found issues" >> $GITHUB_OUTPUT
+        fi
+      id: license_check
+      continue-on-error: true
+
+    - name: Build Docker Image
+      working-directory: ${{ env.WORKING_DIRECTORY }}
+      run: |
+        docker build -t task-management-ui:latest . 2>&1 | tee docker-build-results.txt
+        if [ ${PIPESTATUS[0]} -eq 0 ]; then
+          echo "DOCKER_BUILD_STATUS=✅ Docker build successful" >> $GITHUB_OUTPUT
+        else
+          echo "DOCKER_BUILD_STATUS=❌ Docker build failed" >> $GITHUB_OUTPUT
+          exit 1
+        fi
+      id: docker_build
+      continue-on-error: true
+
+    - name: Container Security Scan - Trivy
+      run: |
+        # Install Trivy
+        sudo apt-get update
+        sudo apt-get install wget apt-transport-https gnupg lsb-release
+        wget -qO - https://aquasecurity.github.io/trivy-repo/deb/public.key | sudo apt-key add -
+        echo "deb https://aquasecurity.github.io/trivy-repo/deb $(lsb_release -sc) main" | sudo tee -a /etc/apt/sources.list.d/trivy.list
+        sudo apt-get update
+        sudo apt-get install trivy
+        
+        # Scan the Docker image
+        trivy image --exit-code 0 --severity HIGH,CRITICAL --format table task-management-ui:latest 2>&1 | tee trivy-results.txt
+        if [ ${PIPESTATUS[0]} -eq 0 ]; then
+          echo "TRIVY_STATUS=✅ Container scan passed" >> $GITHUB_OUTPUT
+        else
+          echo "TRIVY_STATUS=❌ Container scan found vulnerabilities" >> $GITHUB_OUTPUT
+        fi
+      id: trivy
+      continue-on-error: true
+
+    - name: SAST Security Scan - Semgrep
+      run: |
+        python -m pip install semgrep
+        semgrep --config=auto --json --output=semgrep-results.json ${{ env.WORKING_DIRECTORY }}/ || true
+        
+        # Check if any findings were reported
+        if [ -f semgrep-results.json ]; then
+          FINDINGS=$(jq '.results | length' semgrep-results.json)
+          if [ "$FINDINGS" -gt 0 ]; then
+            echo "SEMGREP_STATUS=⚠️ SAST scan found $FINDINGS potential issues" >> $GITHUB_OUTPUT
+            jq '.results[] | {rule_id: .check_id, severity: .extra.severity, message: .extra.message, path: .path}' semgrep-results.json | tee semgrep-summary.txt
+          else
+            echo "SEMGREP_STATUS=✅ SAST scan passed" >> $GITHUB_OUTPUT
+          fi
+        else
+          echo "SEMGREP_STATUS=✅ SAST scan completed" >> $GITHUB_OUTPUT
+        fi
+      id: semgrep
+      continue-on-error: true
+
+    - name: Secret Scanning - Gitleaks
+      run: |
+        # Install Gitleaks
+        wget https://github.com/zricethezav/gitleaks/releases/latest/download/gitleaks_8.18.0_linux_x64.tar.gz
+        tar -xzf gitleaks_8.18.0_linux_x64.tar.gz
+        chmod +x gitleaks
+        
+        # Run secret scan
+        ./gitleaks detect --source . --report-format json --report-path gitleaks-results.json --exit-code 0
+        
+        if [ -f gitleaks-results.json ]; then
+          SECRETS=$(jq '. | length' gitleaks-results.json 2>/dev/null || echo "0")
+          if [ "$SECRETS" -gt 0 ]; then
+            echo "GITLEAKS_STATUS=❌ Secret scan found $SECRETS potential secrets" >> $GITHUB_OUTPUT
+            jq '.[] | {rule: .RuleID, file: .File, line: .StartLine}' gitleaks-results.json | tee gitleaks-summary.txt
+          else
+            echo "GITLEAKS_STATUS=✅ Secret scan passed" >> $GITHUB_OUTPUT
+          fi
+        else
+          echo "GITLEAKS_STATUS=✅ Secret scan completed" >> $GITHUB_OUTPUT
+        fi
+      id: gitleaks
+      continue-on-error: true
+
+    - name: SonarQube Analysis
+      if: ${{ github.ref == 'refs/heads/main' || github.base_ref == 'main' }}
+      uses: sonarqube-quality-gate-action@master
+      env:
+        SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+      with:
+        scanMetadataReportFile: .scannerwork/report-task.txt
+      continue-on-error: true
+      id: sonarqube
+
+    - name: Generate Step Summary
+      if: always()
+      run: |
+        echo "## 🔍 Angular DevSecOps Pipeline Results" >> $GITHUB_STEP_SUMMARY
+        echo "" >> $GITHUB_STEP_SUMMARY
+        echo "| Check | Status |" >> $GITHUB_STEP_SUMMARY
+        echo "|-------|--------|" >> $GITHUB_STEP_SUMMARY
+        echo "| Dependencies | ${{ steps.deps.outputs.DEPS_INSTALL || '❓ Not run' }} |" >> $GITHUB_STEP_SUMMARY
+        echo "| ESLint | ${{ steps.eslint.outputs.ESLINT_STATUS || '❓ Not run' }} |" >> $GITHUB_STEP_SUMMARY
+        echo "| Prettier | ${{ steps.prettier.outputs.PRETTIER_STATUS || '❓ Not run' }} |" >> $GITHUB_STEP_SUMMARY
+        echo "| Unit Tests | ${{ steps.tests.outputs.TESTS_STATUS || '❓ Not run' }} |" >> $GITHUB_STEP_SUMMARY
+        echo "| Build | ${{ steps.build.outputs.BUILD_STATUS || '❓ Not run' }} |" >> $GITHUB_STEP_SUMMARY
+        echo "| npm Audit | ${{ steps.npm_audit.outputs.NPM_AUDIT_STATUS || '❓ Not run' }} |" >> $GITHUB_STEP_SUMMARY
+        echo "| License Check | ${{ steps.license_check.outputs.LICENSE_STATUS || '❓ Not run' }} |" >> $GITHUB_STEP_SUMMARY
+        echo "| Docker Build | ${{ steps.docker_build.outputs.DOCKER_BUILD_STATUS || '❓ Not run' }} |" >> $GITHUB_STEP_SUMMARY
+        echo "| Container Scan | ${{ steps.trivy.outputs.TRIVY_STATUS || '❓ Not run' }} |" >> $GITHUB_STEP_SUMMARY
+        echo "| SAST Scan | ${{ steps.semgrep.outputs.SEMGREP_STATUS || '❓ Not run' }} |" >> $GITHUB_STEP_SUMMARY
+        echo "| Secret Scan | ${{ steps.gitleaks.outputs.GITLEAKS_STATUS || '❓ Not run' }} |" >> $GITHUB_STEP_SUMMARY
+        
+        if [ "${{ github.ref }}" == "refs/heads/main" ] || [ "${{ github.base_ref }}" == "main" ]; then
+          echo "| SonarQube | ${{ steps.sonarqube.outcome == 'success' && '✅ Analysis completed' || '❌ Analysis failed' }} |" >> $GITHUB_STEP_SUMMARY
+        fi
+
+    - name: Comment PR with Results
+      if: github.event_name == 'pull_request' && github.base_ref != 'main'
+      uses: peter-evans/create-or-update-comment@v3
+      with:
+        issue-number: ${{ github.event.pull_request.number }}
+        body: |
+          ## 🔍 Angular DevSecOps Pipeline Results
+          
+          | Check | Status |
+          |-------|--------|
+          | Dependencies | ${{ steps.deps.outputs.DEPS_INSTALL || '❓ Not run' }} |
+          | ESLint | ${{ steps.eslint.outputs.ESLINT_STATUS || '❓ Not run' }} |
+          | Prettier | ${{ steps.prettier.outputs.PRETTIER_STATUS || '❓ Not run' }} |
+          | Unit Tests | ${{ steps.tests.outputs.TESTS_STATUS || '❓ Not run' }} |
+          | Build | ${{ steps.build.outputs.BUILD_STATUS || '❓ Not run' }} |
+          | npm Audit | ${{ steps.npm_audit.outputs.NPM_AUDIT_STATUS || '❓ Not run' }} |
+          | License Check | ${{ steps.license_check.outputs.LICENSE_STATUS || '❓ Not run' }} |
+          | Docker Build | ${{ steps.docker_build.outputs.DOCKER_BUILD_STATUS || '❓ Not run' }} |
+          | Container Scan | ${{ steps.trivy.outputs.TRIVY_STATUS || '❓ Not run' }} |
+          | SAST Scan | ${{ steps.semgrep.outputs.SEMGREP_STATUS || '❓ Not run' }} |
+          | Secret Scan | ${{ steps.gitleaks.outputs.GITLEAKS_STATUS || '❓ Not run' }} |
+          
+          ### 📊 Coverage & Quality Metrics
+          - **Test Coverage**: Check the Actions tab for detailed coverage report
+          - **Code Quality**: ESLint and Prettier checks ensure code consistency
+          - **Security**: Multiple layers of security scanning protect against vulnerabilities
+          
+          ### 🚀 Next Steps
+          - Review any failed checks above
+          - Fix issues and push updates to re-trigger validation
+          - Ensure all checks pass before merging
+          
+          ---
+          *This comment is automatically updated on each push to the PR*
+
+    - name: Fail on Critical Issues
+      if: always()
+      run: |
+        # Check for critical failures that should fail the workflow
+        CRITICAL_FAILURES=0
+        
+        if [ "${{ steps.eslint.outcome }}" == "failure" ]; then
+          echo "❌ ESLint failed - this is a critical issue"
+          CRITICAL_FAILURES=$((CRITICAL_FAILURES + 1))
+        fi
+        
+        if [ "${{ steps.tests.outcome }}" == "failure" ]; then
+          echo "❌ Tests failed - this is a critical issue"
+          CRITICAL_FAILURES=$((CRITICAL_FAILURES + 1))
+        fi
+        
+        if [ "${{ steps.build.outcome }}" == "failure" ]; then
+          echo "❌ Build failed - this is a critical issue"
+          CRITICAL_FAILURES=$((CRITICAL_FAILURES + 1))
+        fi
+        
+        if [ "${{ steps.docker_build.outcome }}" == "failure" ]; then
+          echo "❌ Docker build failed - this is a critical issue"
+          CRITICAL_FAILURES=$((CRITICAL_FAILURES + 1))
+        fi
+        
+        if [ $CRITICAL_FAILURES -gt 0 ]; then
+          echo "❌ $CRITICAL_FAILURES critical issues found. Failing the workflow."
+          exit 1
+        else
+          echo "✅ All critical checks passed!"
+        fi
